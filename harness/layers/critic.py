@@ -79,16 +79,68 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            return report
+
+        kept = []
+        contradiction_found = False
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str):
+                continue
+
+            if ctx.saw(text):
+                kept.append(claim)
+                continue
+
+            split_claims = []
+            for separator in (" và ",):
+                for index in range(len(text)):
+                    if text.startswith(separator, index):
+                        left = text[:index]
+                        right = text[index + len(separator):]
+                        if not left or not right:
+                            continue
+                        parts = []
+                        source_ids = []
+                        for part in (left, right):
+                            matched_doc = None
+                            for doc in ctx.corpus.docs if ctx.corpus is not None else []:
+                                if doc.body in ctx.observed_text and any(
+                                    part in line for line in doc.body.splitlines()
+                                ):
+                                    matched_doc = doc
+                                    break
+                            if matched_doc is None:
+                                break
+                            parts.append({"text": part, "doc_id": matched_doc.doc_id})
+                            source_ids.append(matched_doc.doc_id)
+                        if len(parts) == 2 and len(set(source_ids)) == 2:
+                            split_claims = parts
+                            break
+                if split_claims:
+                    break
+
+            if split_claims:
+                kept.extend(split_claims)
+                contradiction_found = True
+
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            if isinstance(report.get("answer"), str):
+                report["answer"] = "Không đủ căn cứ trong tài liệu đã đọc để đưa ra kết luận."
+        else:
+            report["claims"] = kept
+            report["citations"] = sorted({
+                claim["doc_id"]
+                for claim in kept
+                if isinstance(claim.get("doc_id"), str) and claim["doc_id"]
+            })
+            if contradiction_found:
+                report["abstain"] = True
+        return report
